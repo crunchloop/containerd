@@ -55,6 +55,10 @@ type Config struct {
 	// DmverityMode controls dm-verity behavior: "auto" (use if available), "on" (require), "off" (disable)
 	// Linux only
 	DmverityMode string `toml:"dmverity_mode"`
+
+	// SelfMount makes the snapshotter perform erofs layer mounts itself and
+	// return template-free mounts, for clients without mount-manager support.
+	SelfMount bool `toml:"self_mount"`
 }
 
 func init() {
@@ -96,6 +100,9 @@ func init() {
 				opts = append(opts, erofs.WithDefaultSize(size))
 			}
 
+			if config.SelfMount {
+				opts = append(opts, erofs.WithSelfMount())
+			}
 			if config.DmverityMode != "" {
 				opts = append(opts, erofs.WithDmverityMode(config.DmverityMode))
 			}

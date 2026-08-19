@@ -27,6 +27,7 @@ import (
 	"github.com/containerd/continuity/fs"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
+	"github.com/moby/sys/mountinfo"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
@@ -51,6 +52,7 @@ type SnapshotterConfig struct {
 	remapIDs    bool
 	// dmverityMode controls dm-verity behavior: "auto" (use if .dmverity exists), "on" (require .dmverity), "off" (disable)
 	dmverityMode string
+	selfMount    bool
 }
 
 // Opt is an option to configure the erofs snapshotter
@@ -60,6 +62,14 @@ type Opt func(config *SnapshotterConfig)
 func WithOvlOptions(options []string) Opt {
 	return func(config *SnapshotterConfig) {
 		config.ovlOptions = options
+	}
+}
+
+// WithSelfMount makes the snapshotter mount erofs layers itself and return
+// template-free mounts for clients without mount-manager support.
+func WithSelfMount() Opt {
+	return func(config *SnapshotterConfig) {
+		config.selfMount = true
 	}
 }
 
@@ -114,6 +124,7 @@ type snapshotter struct {
 	blockMode       bool
 	remapIDs        bool
 	dmverityMode    string
+	selfMount       bool
 }
 
 // NewSnapshotter returns a Snapshotter which uses EROFS+OverlayFS. The layers
@@ -189,6 +200,7 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
 		defaultWritable: config.defaultSize,
 		blockMode:       config.defaultSize > 0,
 		remapIDs:        config.remapIDs,
+		selfMount:       config.selfMount,
 		dmverityMode:    config.dmverityMode,
 	}, nil
 }
@@ -325,6 +337,78 @@ func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
 		Type:    "erofs",
 		Options: options,
 	}, nil
+}
+
+// ensureSelfMounted performs an erofs layer mount under the layer's own
+// snapshot directory (idempotently) and returns the mountpoint.
+func (s *snapshotter) ensureSelfMounted(m mount.Mount) (string, error) {
+	base := strings.TrimSuffix(filepath.Base(m.Source), filepath.Ext(m.Source))
+	target := filepath.Join(filepath.Dir(m.Source), "mnt-"+base)
+	if mounted, err := mountinfo.Mounted(target); err == nil && mounted {
+		return target, nil
+	}
+	if err := os.MkdirAll(target, 0755); err != nil {
+		return "", err
+	}
+	if err := m.Mount(target); err != nil {
+		return "", fmt.Errorf("self-mount of %s failed: %w", m.Source, err)
+	}
+	return target, nil
+}
+
+// resolveSelfMounts converts a mount set ending in a templated mount into a
+// directly-mountable set: every erofs mount is performed by the snapshotter
+// and the final mount's template references are substituted with the real
+// mountpoints.
+func (s *snapshotter) resolveSelfMounts(mounts []mount.Mount) ([]mount.Mount, error) {
+	points := make([]string, len(mounts))
+	for idx, m := range mounts {
+		if m.Type != "erofs" {
+			continue
+		}
+		p, err := s.ensureSelfMounted(m)
+		if err != nil {
+			return nil, err
+		}
+		points[idx] = p
+	}
+	last := mounts[len(mounts)-1]
+	subst := func(v string) string {
+		for idx, p := range points {
+			if p == "" {
+				continue
+			}
+			v = strings.ReplaceAll(v, fmt.Sprintf("{{ mount %d }}", idx), p)
+		}
+		if i := strings.Index(v, "{{ overlay "); i >= 0 {
+			var lo, hi int
+			if _, err := fmt.Sscanf(v[i:], "{{ overlay %d %d }}", &lo, &hi); err == nil {
+				joined := strings.Join(points[lo:hi+1], ":")
+				v = strings.ReplaceAll(v, fmt.Sprintf("{{ overlay %d %d }}", lo, hi), joined)
+			}
+		}
+		return v
+	}
+	last.Source = subst(last.Source)
+	for i := range last.Options {
+		last.Options[i] = subst(last.Options[i])
+	}
+	switch last.Type {
+	case "format/mkdir/overlay":
+		last.Type = "overlay"
+	case "format/bind":
+		last.Type = "bind"
+	}
+	return []mount.Mount{last}, nil
+}
+
+// unmountSelfMounts tears down any self-performed layer mounts under a
+// snapshot directory. Best effort: called from Remove's cleanup.
+func unmountSelfMounts(dir string) {
+	matches, _ := filepath.Glob(filepath.Join(dir, "mnt-*"))
+	for _, m := range matches {
+		_ = mount.UnmountAll(m, 0)
+	}
 }
 
 func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]mount.Mount, error) {
@@ -470,11 +554,15 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
 		// End up with one single lowerdir (e.g. fsmerge on):
 		// it's unsupported by overlayfs
 		if !writable {
-			return append(mounts, mount.Mount{
+			all := append(mounts, mount.Mount{
 				Type:    "format/bind",
 				Source:  fmt.Sprintf("{{ mount %d }}", first),
 				Options: append(options, "ro", "rbind"),
-			}), nil
+			})
+			if s.selfMount {
+				return s.resolveSelfMounts(all)
+			}
+			return all, nil
 		}
 		options = append(options, fmt.Sprintf("lowerdir={{ mount %d }}", first))
 	} else {
@@ -482,11 +570,15 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info) ([]moun
 	}
 	options = append(options, s.ovlOptions...)
 
-	return append(mounts, mount.Mount{
+	all := append(mounts, mount.Mount{
 		Type:    "format/mkdir/overlay",
 		Source:  "overlay",
 		Options: options,
-	}), nil
+	})
+	if s.selfMount {
+		return s.resolveSelfMounts(all)
+	}
+	return all, nil
 }
 
 func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, key, parent string, opts []snapshots.Opt) (_ []mount.Mount, err error) {
@@ -773,6 +865,9 @@ func (s *snapshotter) Remove(ctx context.Context, key string) (err error) {
 			// during Deactivate/Unmount, not here in Remove()
 
 			for _, dir := range removals {
+				if s.selfMount {
+					unmountSelfMounts(dir)
+				}
 				if err := os.RemoveAll(dir); err != nil {
 					log.G(ctx).WithError(err).WithField("path", dir).Warn("failed to remove directory")
 				}

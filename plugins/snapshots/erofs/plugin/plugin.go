@@ -68,6 +68,14 @@ func init() {
 		Config: &Config{},
 		InitFn: func(ic *plugin.InitContext) (any, error) {
 			ic.Meta.Platforms = append(ic.Meta.Platforms, platforms.DefaultSpec())
+			// Also advertise native erofs-layer images: the erofs converter
+			// stamps os.features=["erofs"] into the image config, and unpack
+			// platform checks compare that against the platforms declared
+			// here. Without this, clients refuse to unpack the very images
+			// the converter produces.
+			erofsPlatform := platforms.DefaultSpec()
+			erofsPlatform.OSFeatures = []string{"erofs"}
+			ic.Meta.Platforms = append(ic.Meta.Platforms, erofsPlatform)
 
 			config, ok := ic.Config.(*Config)
 			if !ok {

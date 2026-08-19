@@ -54,6 +54,16 @@ type erofsDiff struct {
 	enableTarIndex bool
 	// enableDmverity enables formatting layers with dm-verity after creation
 	enableDmverity bool
+	// linkBlobDir, when non-empty, is the content store's blobs directory
+	// (<content-root>/blobs). Uncompressed native EROFS layers are then
+	// hardlinked from the content store into the snapshot instead of copied.
+	// Content blobs are immutable and content GC unlinks rather than
+	// truncates, so an extra link is safe; any link failure falls back to
+	// the copy path. This removes the only data-sized operation from the
+	// (chain-serialized) apply step: a copy of a freshly-ingested blob
+	// forces writeback of its dirty extents even on reflink filesystems,
+	// which measured at seconds for large layers.
+	linkBlobDir string
 }
 
 // DifferOpt is an option for configuring the erofs differ
@@ -77,6 +87,14 @@ func WithTarIndexMode() DifferOpt {
 func WithDmverity() DifferOpt {
 	return func(d *erofsDiff) {
 		d.enableDmverity = true
+	}
+}
+
+// WithBlobLinkDir enables hardlinking uncompressed native EROFS layers from
+// the content store's blobs directory instead of copying them.
+func WithBlobLinkDir(dir string) DifferOpt {
+	return func(d *erofsDiff) {
+		d.linkBlobDir = dir
 	}
 }
 
@@ -159,6 +177,15 @@ func (s erofsDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []
 	layerBlobPath := path.Join(layer, "layer.erofs")
 	// Allow copy file range when there is an uncompressed native EROFS layer
 	if fastcopy {
+		if s.linkBlobDir != "" {
+			src := path.Join(s.linkBlobDir, desc.Digest.Algorithm().String(), desc.Digest.Encoded())
+			if lerr := os.Link(src, layerBlobPath); lerr == nil {
+				log.G(ctx).WithField("path", layerBlobPath).Debug("Applied layer by hardlinking uncompressed EROFS blob")
+				return desc, nil
+			} else {
+				log.G(ctx).WithError(lerr).WithField("src", src).Debug("hardlink of EROFS blob failed, falling back to copy")
+			}
+		}
 		f, err := os.Create(layerBlobPath)
 		if err != nil {
 			return emptyDesc, err

@@ -37,6 +37,10 @@ func setImmutable(path string, enable bool) error {
 	return errdefs.ErrNotImplemented
 }
 
+func supportsFileBackedErofs(root string) bool {
+	return false
+}
+
 func cleanupUpper(upper string) error {
 	return nil
 }

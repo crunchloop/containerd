@@ -33,6 +33,34 @@ import (
 	"github.com/containerd/containerd/v2/internal/erofsutils"
 )
 
+// supportsFileBackedErofs reports whether the running kernel can mount erofs
+// images directly from a regular file (CONFIG_EROFS_FS_BACKED_BY_FILE, since
+// 6.12) -- in which case layer mounts need no loop device at all. Probed by
+// mounting a garbage regular file: a kernel with the feature opens the file
+// and rejects the bad superblock with EINVAL; one without it rejects the
+// non-block source with ENOTBLK before ever reading it. Only EINVAL claims
+// support, so any unexpected failure (EPERM in a locked-down namespace, a
+// future errno change) degrades to loop mounts rather than to broken ones.
+func supportsFileBackedErofs(root string) bool {
+	probe := filepath.Join(root, ".file-backed-probe")
+	if err := os.WriteFile(probe, make([]byte, 4096), 0600); err != nil {
+		return false
+	}
+	defer os.Remove(probe)
+	target := filepath.Join(root, ".file-backed-probe-mnt")
+	if err := os.Mkdir(target, 0700); err != nil {
+		return false
+	}
+	defer os.Remove(target)
+	err := unix.Mount(probe, target, "erofs", unix.MS_RDONLY, "")
+	if err == nil {
+		// Cannot happen for a zeroed file; never leave a probe mounted.
+		_ = unix.Unmount(target, 0)
+		return true
+	}
+	return err == unix.EINVAL
+}
+
 // defaultWritableSize is set to 0 for Linux to match the default behavior of
 // other snapshotters available on Linux.
 const defaultWritableSize = 0

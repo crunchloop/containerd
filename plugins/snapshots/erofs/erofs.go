@@ -125,6 +125,10 @@ type snapshotter struct {
 	remapIDs        bool
 	dmverityMode    string
 	selfMount       bool
+	// fileBackedMounts is probed from the kernel at construction: when the
+	// kernel mounts erofs images straight from files, layer mounts carry no
+	// "loop" option and consume no loop devices.
+	fileBackedMounts bool
 }
 
 // NewSnapshotter returns a Snapshotter which uses EROFS+OverlayFS. The layers
@@ -191,17 +195,23 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
 		return nil, err
 	}
 
+	fileBacked := supportsFileBackedErofs(root)
+	if fileBacked {
+		log.L.Info("erofs: kernel supports file-backed mounts, layer mounts will not use loop devices")
+	}
+
 	return &snapshotter{
-		root:            root,
-		ms:              ms,
-		ovlOptions:      config.ovlOptions,
-		enableFsverity:  config.enableFsverity,
-		setImmutable:    config.setImmutable,
-		defaultWritable: config.defaultSize,
-		blockMode:       config.defaultSize > 0,
-		remapIDs:        config.remapIDs,
-		selfMount:       config.selfMount,
-		dmverityMode:    config.dmverityMode,
+		root:             root,
+		ms:               ms,
+		ovlOptions:       config.ovlOptions,
+		enableFsverity:   config.enableFsverity,
+		setImmutable:     config.setImmutable,
+		defaultWritable:  config.defaultSize,
+		blockMode:        config.defaultSize > 0,
+		remapIDs:         config.remapIDs,
+		selfMount:        config.selfMount,
+		dmverityMode:     config.dmverityMode,
+		fileBackedMounts: fileBacked,
 	}, nil
 }
 
@@ -265,6 +275,17 @@ func (s *snapshotter) prepareDirectory(ctx context.Context, snapshotDir string, 
 	return td, nil
 }
 
+// erofsMountOptions returns the base options for an erofs layer mount: loop
+// is only requested when the kernel cannot mount the blob file directly. The
+// ext4 block-mode mounts elsewhere keep loop unconditionally -- ext4 has no
+// file-backed mount support.
+func (s *snapshotter) erofsMountOptions() []string {
+	if s.fileBackedMounts {
+		return []string{"ro"}
+	}
+	return []string{"ro", "loop"}
+}
+
 func (s *snapshotter) mountFsMeta(snap storage.Snapshot, id int) (mount.Mount, bool) {
 	mergedMeta := s.fsMetaPath(snap.ParentIDs[id])
 	if fi, err := os.Stat(mergedMeta); err != nil || fi.Size() == 0 {
@@ -274,7 +295,7 @@ func (s *snapshotter) mountFsMeta(snap storage.Snapshot, id int) (mount.Mount, b
 	m := mount.Mount{
 		Source:  mergedMeta,
 		Type:    "erofs",
-		Options: []string{"ro", "loop"},
+		Options: s.erofsMountOptions(),
 	}
 	for j := len(snap.ParentIDs) - 1; j >= id; j-- {
 		path := s.layerBlobPath(snap.ParentIDs[j])
@@ -324,7 +345,7 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
 // createErofsMount creates a mount specification for an EROFS layer.
 // Applies dmverityMode policy and passes it to the mount handler.
 func (s *snapshotter) createErofsMount(layerBlob string) (mount.Mount, error) {
-	options := []string{"ro", "loop"}
+	options := s.erofsMountOptions()
 
 	if dmverityOpt, err := s.applyDmverityPolicy(layerBlob); err != nil {
 		return mount.Mount{}, err
